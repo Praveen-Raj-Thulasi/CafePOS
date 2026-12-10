@@ -1,24 +1,58 @@
 # Cafinity POS
 
-Cafinity is a point-of-sale system for a café. It covers the floor plan and table orders, a customer QR menu, a kitchen display, delivery handoff, payments, cash sessions, promotions, and sales reporting. The frontend is React with Vite. The backend is an Express API with Socket.io for live updates.
+Cafinity is a point-of-sale system for a café. Staff run the floor, the kitchen, and payments from browser screens. Customers order from a QR code on their table and do not log in.
 
-The code was renamed from "Odoo Cafe". Some infrastructure names and docs still use the old name.
+## How it works
 
-## Contents
+1. **Set up the floor.** Admins create floors and tables. Each table has a seat count and a status, Vacant or Active.
+2. **Take an order.** A customer scans the table's QR code, or a cashier enters the order. The system creates an `Order` with its items and marks the table Active.
+3. **Cook.** Items that need the kitchen appear on the Kitchen Display. Cooks move each item from ToCook to Preparing to Completed. When every item is done, the order is Ready, and then Served.
+4. **Settle the bill.** A cashier settles the table's unpaid orders. The system applies the best automatic promotion and any coupon, marks the orders Paid and Completed, and sets the table to Vacant when nothing is left unpaid.
+5. **Close the shift.** A cashier opens a cash session at the start of a shift and closes it with the cash counted. Admins see sales on the dashboard and in reports.
 
-- [Architecture](#architecture)
-- [Features by role](#features-by-role)
-- [Project layout](#project-layout)
-- [Data model](#data-model)
-- [API reference](#api-reference)
-- [Real-time events](#real-time-events)
-- [Local setup](#local-setup)
-- [Scripts](#scripts)
-- [Configuration](#configuration)
-- [Deployment](#deployment)
-- [Known issues](#known-issues)
+A customer who pays on their phone marks the bill "claimed paid". A cashier then confirms or rejects the claim.
 
-## Architecture
+### Key terms
+
+- **Table:** A seating spot on a floor. Its status shows whether it is in use.
+- **Order:** One set of items placed on a table. A table can hold several orders, and each QR visitor gets a separate bill (`qrSessionId`).
+- **Bill:** The unpaid orders for a table, or for one QR visitor, totalled at settlement.
+- **KDS (Kitchen Display System):** The kitchen screen that lists items to cook.
+- **Cash session:** One cash drawer period, opened and closed by a cashier.
+- **Promotion:** An automatic discount applied at settlement. **Coupon:** A code a cashier enters at settlement.
+
+### Roles
+
+| Role | Screens | Purpose |
+| --- | --- | --- |
+| Admin | Dashboard, reports, menu, marketing, employees, and all staff screens | Runs the café and sees all data |
+| Cashier | Floor plan, order entry, pending verifications, cash sessions | Takes orders and payments |
+| Kitchen | Kitchen Display | Prepares items |
+| Servant | Servant portal | Delivers orders to tables |
+| Customer | QR menu and customer display (no login) | Orders and claims payment |
+
+## Screens
+
+| Screen | Who | What it does |
+| --- | --- | --- |
+| Floor plan (`/floor`) | Admin, Cashier | Shows each table as Vacant or Active. Opens a table's order screen. |
+| Order entry (`/order/:tableId`) | Admin, Cashier | Adds items to a table, sends them to the kitchen, and opens the payment modal. |
+| Payments | Admin, Cashier | Settles a bill, applies a coupon, and can email a receipt. |
+| QR menu (`/menu/:tableId`) | Customers | Orders from the table's QR code. Checks the table's seat count. Suggests faster items when the wait is 10 minutes or more. |
+| Kitchen Display (`/kds`) | Admin, Kitchen | Shows open tickets, sorted by wait time and cooking time. |
+| Servant portal (`/servant`) | Admin, Servant | Delivery view. The dispatch endpoint behind it is a mock. |
+| Pending verifications | Cashier | Lists claimed payments for the cashier to confirm or reject. |
+| Cash sessions | Cashier | Opens and closes a cash session. |
+| Dashboard (`/dashboard`) | Admin | Today's revenue and completed orders, 7 days of sales, and popular items. |
+| Reports (`/reports`) | Admin | Totals, sales trend, top products, top categories, and top orders. |
+| Menu manager (`/menu-manager`) | Admin | Manages categories and products. A product has a price, tax, cooking time, and a KDS flag. |
+| Marketing (`/marketing`) | Admin | Manages coupons (entered by code) and promotions (applied automatically). |
+| Employees (`/employees`) | Admin | Creates staff accounts, archives them, and resets passwords. |
+| Customer display (`/customer-display`) | Anyone with the page open | Shows the current order to the customer. Updates from `cfd_*` socket events. |
+
+## Technical overview
+
+### Architecture
 
 ```
  Browser (React + Vite)           Customer phone (QR menu)
@@ -37,36 +71,24 @@ The code was renamed from "Odoo Cafe". Some infrastructure names and docs still 
    table "documents": id, collection, data (JSONB)
 ```
 
-The backend stores data in PostgreSQL, not MongoDB, even though `mongoose` is listed in `backend/package.json`. `backend/registerMock.js` intercepts every `require('mongoose')` and returns `backend/config/mongooseMock.js`. That file is a small Mongoose-like ORM. It saves each document as a JSONB row in one table, and it supports `find`, `findOne`, `findById`, `create`, `save`, `populate`, `distinct`, and `countDocuments`. It loads the whole collection and filters in Node, so it suits small datasets only.
+### Stack
 
-Backend layers:
+- **Frontend:** React 19, Vite 8, React Router 7, Socket.io client, Recharts, jsPDF, qrcode.react.
+- **Backend:** Node.js (CommonJS), Express 5, Socket.io 4, jsonwebtoken, bcryptjs, nodemailer, pg.
+- **Database:** PostgreSQL. Local development uses a Docker container. Production uses Aurora PostgreSQL.
+- **Infrastructure:** Docker, AWS ECS Fargate, Application Load Balancer, API Gateway, Secrets Manager, and Terraform.
+
+### Storage layer
+
+The backend uses PostgreSQL, not MongoDB, even though `mongoose` is listed in `backend/package.json`. `backend/registerMock.js` intercepts every `require('mongoose')` and returns `backend/config/mongooseMock.js`. That file is a small Mongoose-like ORM. It saves each document as a JSONB row in one table, and it supports `find`, `findOne`, `findById`, `create`, `save`, `populate`, `distinct`, and `countDocuments`. It loads the whole collection and filters in Node, so it suits small datasets only.
+
+### Backend layers
 
 - **Routes** (`backend/routes/`) attach guards. `protect` checks the JWT, and `admin` checks the role.
 - **Controllers** (`backend/controllers/`) hold the business logic and call the models directly. There is no service layer.
 - **Models** (`backend/models/`) define the schemas. For example, `User` hashes its password in a pre-save hook.
 
-## Features by role
-
-Roles are `Admin`, `Cashier`, `Kitchen`, and `Servant`. The frontend reads the role from `sessionStorage` to choose which pages to show. The backend enforces access on some routes only. See [Known issues](#known-issues).
-
-| Area | Who uses it | What it does |
-| --- | --- | --- |
-| Floor plan (`/floor`) | Admin, Cashier | Shows tables as Vacant or Active. Opens a table's order screen. |
-| Order entry (`/order/:tableId`) | Admin, Cashier | Adds menu items to a table, sends them to the kitchen, and opens the payment modal. |
-| Payments | Admin, Cashier | Settles a bill with a payment method, applies a coupon discount, and can email a receipt. |
-| Customer QR menu (`/menu/:tableId`) | Customers, no login | Orders from the table's QR code. Each QR visitor gets a `qrSessionId`, so one table can hold several separate bills. Checks the table's seat count. Suggests faster items when the wait is 10 minutes or more. Customers can mark a bill "claimed paid". |
-| Kitchen Display (`/kds`) | Admin, Kitchen | Shows open order tickets, sorted by wait time and cooking time. Items move through ToCook, Preparing, and Completed. |
-| Servant portal (`/servant`) | Admin, Servant | Delivery view for servants. The dispatch endpoint behind it is a mock that emits a fixed event. |
-| Pending verifications | Cashier | Lists payments that customers claimed. The cashier confirms or rejects each one. |
-| Cash sessions | Cashier | Opens a session with starting cash and closes it with the counted cash. |
-| Dashboard (`/dashboard`) | Admin | Shows today's revenue and completed orders, the last 7 days of sales, and popular items. |
-| Reports (`/reports`) | Admin | Shows totals, a sales trend, top products, top categories, and top orders. |
-| Menu manager (`/menu-manager`) | Admin | Creates, edits, and deletes categories and products. A product has a price, tax, cooking time, and a KDS flag. |
-| Marketing (`/marketing`) | Admin | Creates coupons (manual codes) and promotions (automatic discounts). |
-| Employees (`/employees`) | Admin | Creates staff accounts, archives them, and resets passwords. |
-| Customer display (`/customer-display`) | Anyone with the page open | Shows the current order to the customer. It listens for `cfd_*` socket events. |
-
-## Project layout
+### Project layout
 
 ```
 CafePOS/
@@ -96,19 +118,19 @@ CafePOS/
 │   │   └── utils/             pdfGenerator and helpers
 │   └── vite.config.js
 ├── infra/                     Terraform for ECS, ALB, API Gateway, IAM, secrets
-├── deploy.sh, push_image.sh, push_image.ps1, start.sh, stop.sh
-├── aws_architecture_analysis.md   Older architecture notes (partly outdated)
+│   ├── deploy.sh, push_image.sh, push_image.ps1, start.sh, stop.sh
+├── aws_architecture_analysis.md   Older architecture notes (outdated)
 └── README.md
 ```
 
 ## Data model
 
-The table below lists each model and what it stores. Order and OrderItem are separate collections. An item points to its order by `order` id.
+Order and OrderItem are separate collections. An item points to its order through the `order` id.
 
 | Model | Key fields | Notes |
 | --- | --- | --- |
 | `Floor` | `name` | Groups tables. |
-| `Table` | `tableNumber`, `floor`, `seats`, `status` (Vacant, Active) | Status changes when orders start and when bills are settled. |
+| `Table` | `tableNumber`, `floor`, `seats`, `status` (Vacant, Active) | Becomes Active when an order starts and Vacant when its bills are settled. |
 | `Category` | `name`, `color` | Groups products on the menu. |
 | `Product` | `name`, `price`, `tax`, `cookingTime`, `kdsAssigned`, `category` | `cookingTime` in minutes drives wait estimates. |
 | `Order` | `orderNumber`, `table`, `session`, `customer`, `qrSessionId`, `channel`, `status`, `paymentStatus`, `paymentMethod`, `subtotal`, `tax`, `discount`, `total` | `channel` is QR, Cashier, or Waitstaff. `status` runs Pending, Preparing, Ready, Served, Completed, Cancelled. `paymentStatus` runs Unpaid, PendingVerification, Paid. |
@@ -119,15 +141,13 @@ The table below lists each model and what it stores. Order and OrderItem are sep
 | `Coupon` | `code` (uppercase), `discountType`, `discountValue`, `isActive` | Entered manually at payment. |
 | `OrderEvent` | Event log schema | Defined but not written by any code yet. |
 
-Relations: Floor has many Tables. Table has many Orders. Order has many OrderItems. OrderItem refers to a Product. Product belongs to a Category.
-
 ## API reference
 
 All routes are under `/api`. "Bearer" means the request needs an `Authorization: Bearer <token>` header from `/api/auth/login`. "Admin" means the token's user must have the Admin role.
 
 | Area | Method and path | Auth |
 | --- | --- | --- |
-| Auth | `POST /auth/login`, `POST /auth/register` | None. Register as Admin needs `rootPassword`. |
+| Auth | `POST /auth/login`, `POST /auth/register` | None. Registering as Admin needs `rootPassword`. |
 | Floors and tables | `GET /floors`, `POST /floors`, `DELETE /floors/:id`, `POST /tables`, `PUT /tables/:id`, `DELETE /tables/:id`, `PUT /tables/:id/status` | `GET /floors` and status update need Bearer. The rest need Admin. |
 | Categories | `GET /categories`, `POST /categories`, `PUT /categories/:id`, `DELETE /categories/:id` | Writes need Admin. |
 | Products | `GET /products`, `GET /products/alternatives/:productId`, `POST /products`, `PUT /products/:id`, `DELETE /products/:id` | Writes need Admin. |
@@ -167,7 +187,7 @@ The server broadcasts these events through Socket.io. Clients connect to the sam
 ### Prerequisites
 
 - Node.js 20 or later. The backend Docker image uses Node 20.
-- PostgreSQL 15 or 16. Docker is the easiest way to run it.
+- PostgreSQL 15 or 16. Docker is the simplest way to run it.
 
 ### 1. Start PostgreSQL
 
@@ -242,13 +262,13 @@ Backend scripts run with `node` from the `backend/` folder. Only `seed` is wired
 | `test-iam.js` | Checks IAM database login. It points at a hardcoded production host, so do not run it locally. |
 | `fetch_logs.js` | Reads CloudWatch logs from a hardcoded log stream. |
 
-The frontend scripts are `npm run dev`, `npm run build`, `npm run lint`, and `npm run preview`.
+Frontend scripts: `npm run dev`, `npm run build`, `npm run lint`, and `npm run preview`.
 
 There is no automated test suite. No script checks that it is pointed at a local database. Every script uses whatever `MONGO_URI` and `DATABASE_URL` point to, so check those values before running one.
 
 ## Configuration
 
-Set these environment variables for the backend. Use `backend/.env` for local runs (it is gitignored), or pass them to the process.
+Backend environment variables. Set them in `backend/.env` for local runs (the file is gitignored), or pass them to the process.
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
@@ -272,13 +292,13 @@ The production target is AWS:
 - **Gateway:** An API Gateway HTTP API forwards all paths to the load balancer.
 - **Database:** An existing Aurora PostgreSQL cluster. Terraform reads it as a data source. The app connects with an IAM auth token when the host is an Amazon endpoint.
 - **Secrets:** Secrets Manager holds the database URL, JWT secret, and email credentials. ECS injects them into the task.
-- **Infrastructure code:** `infra/` contains the Terraform. `deploy.sh` runs `terraform init`, `validate`, and `plan`.
+- **Infrastructure code:** `infra/` contains the Terraform.
 
 Deploy steps:
 
-1. Run `./deploy.sh` to plan the Terraform changes.
-2. Run `./push_image.sh` (or `push_image.ps1` on Windows). It builds the image, pushes it to ECR, and forces a new ECS deployment.
-3. Use `./stop.sh` and `./start.sh` to scale the service to 0 or 1 task.
+1. Run `infra/deploy.sh` to plan the Terraform changes.
+2. Run `infra/push_image.sh` (or `infra/push_image.ps1` on Windows). It builds the image, pushes it to ECR, and forces a new ECS deployment.
+3. Use `infra/stop.sh` and `infra/start.sh` to scale the service to 0 or 1 task.
 
 For a local Docker stack, `backend/docker-compose.yml` runs the backend with a bind mount and a PostgreSQL container. It loads `backend/.env`. `docker-compose.prod.yml` runs only the backend and expects an external database.
 
@@ -286,7 +306,7 @@ The frontend has no Dockerfile or hosting setup. Build it with `npm run build`, 
 
 ## Known issues
 
-These come from reading the code and from testing a local instance. They are listed by area. Fix the security items before exposing the API to a network.
+These come from reading the code and from testing a local instance. Fix the security items before exposing the API to a network.
 
 **Security**
 
@@ -295,10 +315,10 @@ These come from reading the code and from testing a local instance. They are lis
 - `POST /api/orders` trusts the `unitPrice` and `taxRate` in the request. Orders can be placed at any price. Testing this locally created an order at 0.01 per item.
 - `settleBill` applies the `appliedDiscount` value from the request, with no check against a coupon or a cap. A bill can be reduced to zero.
 - `/api/dispatch/assign` is public.
-- Creating an Admin needs the root password, but the default `odoomasterkey` is in the source. Set `ROOT_ADMIN_PASSWORD` in every deployed environment.
+- Registering an Admin needs the root password, but the default `odoomasterkey` is in the source. Set `ROOT_ADMIN_PASSWORD` in every deployed environment.
 - Archived users keep access until their token expires, because `protect` does not check `isArchived`.
 - Socket.io accepts connections from any origin without a login.
-- The database connection in production skips certificate verification (`rejectUnauthorized: false`).
+- The production database connection skips certificate verification (`rejectUnauthorized: false`).
 - `infra/secrets.tf` contains a plain-text database password, and the file is tracked in git.
 - `infra/testApi.js` and `test-iam.js` point at production.
 
@@ -324,4 +344,4 @@ These come from reading the code and from testing a local instance. They are lis
 
 - `aws_architecture_analysis.md` describes MongoDB Atlas, S3, and CloudFront, none of which the app uses.
 - `frontend/FRONTEND_DOCUMENTATION.md` says the app stores the session in `localStorage`. It uses `sessionStorage`.
-- The `frontend/package-lock.json` is out of sync with `package.json`.
+- `frontend/package-lock.json` is out of sync with `package.json`.
